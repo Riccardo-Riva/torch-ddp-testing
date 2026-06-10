@@ -1,3 +1,9 @@
+# uv
+uv.lock
+
+# data
+data/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -216,3 +222,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# local uv cache (kept off NFS home quota)
+.uv-cache/

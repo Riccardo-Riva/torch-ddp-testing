@@ -1,0 +1,30 @@
+[project]
+name = "torch-ddp-testing"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "ipykernel>=7.2.0",
+    "lightning>=2.6.5",
+    "torch==2.11.0",
+]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+# src layout: put src/ on the import path so its modules are importable by
+# bare name (e.g. `from callbacks import ...`) from anywhere — main.py,
+# scripts/, notebooks — without a `src.` prefix or relative imports.
+package-dir = { "" = "src" }
+py-modules = ["callbacks", "dataset", "model", "module"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
