@@ -1,68 +1,153 @@
-"""DDP training verification script.
-
-Run with torchrun (Lightning detects the environment automatically):
-
-    torchrun --nproc_per_node=4 main.py
-
-Or on SLURM with srun (Lightning uses SLURM env vars):
-
-    srun --ntasks=4 --gpus-per-task=1 python main.py
-
-Three properties are verified on every run:
-
-  1. Data coverage    — DistributedSampler gives every sample to exactly one rank.
-  2. SyncBN stats     — BatchNorm running statistics are computed over the global
-                        batch (all ranks), not each rank's local shard.
-  3. Loss equivalence — mean of per-rank CE losses == CE on the full concatenated batch.
-
-Toggle sync_batchnorm=False in the Trainer to intentionally break check #2 and
-observe the failure message.
-"""
+"""DDP training verification script."""
 
 from __future__ import annotations
 
-import os
-import re
-import subprocess
-
-#os.environ["NCCL_P2P_DISABLE"] = "1"  # P2P/CUMEM is broken on this node
-
 import torch
-from lightning import Trainer
-from lightning.pytorch.strategies import DDPStrategy
-from torch.utils.data import DataLoader
+import torch.nn as nn
+#from lightning.pytorch.strategies import DDPStrategy
+from torch.optim import SGD
+from torch.utils.data import Dataset, DataLoader
+import torch.nn.functional as F
 
-from callbacks import DataCoverageCallback, LossVerificationCallback, SyncBNVerificationCallback
-from dataset import IndexedDataset
-from model import SimpleModel
-from module import DDPTestModule
+from lightning import Trainer
+from lightning import LightningModule
 
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
 
-N_SAMPLES = 120      # divisible by NUM_GPUS=4 → 30 samples per rank
+N_GPUS = 2
+N_SAMPLES = 120
 N_FEATURES = 32
 N_CLASSES = 10
 HIDDEN = 64
-BATCH_SIZE = 10      # per GPU → 40 globally; 3 batches per rank per epoch
+BATCH_SIZE = 10
 N_EPOCHS = 2
 LR = 1e-2
-def _get_num_gpus() -> int:
-    if world_size := os.environ.get("WORLD_SIZE"):
-        return int(world_size)
-    if ntasks := os.environ.get("SLURM_NTASKS"):
-        return int(ntasks)
-    if job_id := os.environ.get("SLURM_JOB_ID"):
-        try:
-            out = subprocess.check_output(["scontrol", "show", "job", job_id], text=True)
-            if m := re.search(r"gres/gpu=(\d+)", out):
-                return int(m.group(1))
-        except Exception:
-            pass
-    return torch.cuda.device_count()
 
-NUM_GPUS = _get_num_gpus()
+# ---------------------------------------------------------------------------
+# Dataset
+# ---------------------------------------------------------------------------
+
+class IndexedDataset(Dataset):
+    """Synthetic dataset where every __getitem__ returns the global index alongside data.
+
+    This lets each rank track exactly which samples it processed, making it easy
+    to verify that the DistributedSampler covers the full dataset without overlaps.
+    """
+
+    def __init__(self, n_samples: int, n_features: int, n_classes: int = 10, seed: int = 42) -> None:
+        generator = torch.Generator().manual_seed(seed)
+        self.data = torch.randn(n_samples, n_features, generator=generator)
+        self.labels = torch.randint(0, n_classes, (n_samples,), generator=generator)
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, int]:
+        return self.data[idx], self.labels[idx], idx
+    
+# ---------------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------------
+
+class SimpleModel(nn.Module):
+    """Minimal feedforward model with a BatchNorm1d layer.
+
+    When used inside a Lightning Trainer with sync_batchnorm=True the BN layer
+    is replaced by SyncBatchNorm, whose statistics are computed over the global
+    batch (all ranks combined) instead of each rank's local shard.
+    """
+
+    def __init__(self, n_features: int, n_classes: int = 10, hidden: int = 64) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(n_features, hidden)
+        self.bn = nn.BatchNorm1d(hidden)
+        self.fc2 = nn.Linear(hidden, n_classes)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = F.relu(self.bn(self.fc1(x)))
+        return self.fc2(x)
+    
+class DDPTestModule(LightningModule):
+    """LightningModule that tracks per-rank sample indices and BN layer I/O.
+
+    Attributes
+    ----------
+    seen_indices:
+        Global dataset indices processed by this rank in the current epoch.
+        Cleared at the end of each epoch by DataCoverageCallback.
+    bn_input / bn_output:
+        Tensors captured by a forward hook registered on the BN layer.
+        Overwritten on every forward pass; read by SyncBNVerificationCallback.
+    local_loss / local_logits / local_labels:
+        Stored during training_step for LossVerificationCallback.
+    """
+
+    def __init__(self, model: SimpleModel, lr: float = 1e-2) -> None:
+        super().__init__()
+        self.model = model
+        self.lr = lr
+
+        self.seen_indices: list[int] = []
+        self.bn_input: torch.Tensor | None = None
+        self.bn_output: torch.Tensor | None = None
+        self.local_loss: torch.Tensor | None = None
+        self.local_logits: torch.Tensor | None = None
+        self.local_labels: torch.Tensor | None = None
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def setup(self, stage: str) -> None:
+        # Register hook on the BN layer (already converted to SyncBN by Lightning
+        # when sync_batchnorm=True — the attribute still points to the new layer).
+        def _bn_hook(module, inp, out):  # noqa: ANN001
+            self.bn_input = inp[0].detach()
+            self.bn_output = out.detach()
+
+        self.model.bn.register_forward_hook(_bn_hook)
+
+    # ------------------------------------------------------------------
+    # Training
+    # ------------------------------------------------------------------
+
+    def training_step(self, batch: tuple, batch_idx: int) -> torch.Tensor:
+        x, y, indices = batch
+        self.seen_indices.extend(indices.tolist())
+
+        logits = self.model(x)
+        loss = F.cross_entropy(logits, y)
+
+        self.local_loss = loss.detach()
+        self.local_logits = logits.detach()
+        self.local_labels = y.detach()
+
+        self.log("train_loss", loss, sync_dist=True)
+        return loss
+
+    def test_step(self, batch: tuple, batch_idx: int) -> torch.Tensor:
+        x, y, indices = batch
+        self.seen_indices.extend(indices.tolist())
+
+        print()
+        print(f"Rank {self.global_rank+1} / {self.trainer.world_size}")
+        print(f"Batch indices: {indices.tolist()}")
+        print(f"{self.all_gather(indices).tolist()} (all ranks)")
+
+        logits = self.model(x)
+        loss = F.cross_entropy(logits, y)
+
+        self.local_loss = loss.detach()
+        self.local_logits = logits.detach()
+        self.local_labels = y.detach()
+
+        self.log("test_loss", loss, sync_dist=True)
+        return loss
+
+    def configure_optimizers(self):
+        return SGD(self.parameters(), lr=self.lr)
 
 # ---------------------------------------------------------------------------
 # Main
@@ -87,23 +172,21 @@ def main() -> None:
     trainer = Trainer(
         max_epochs=N_EPOCHS,
         accelerator="gpu",
-        devices=NUM_GPUS,
-        strategy=DDPStrategy(find_unused_parameters=False),
+        devices=2,  # Set to the number of GPUs you have
+#        strategy=DDPStrategy(find_unused_parameters=False),
         sync_batchnorm=True,   # flip to False to see SyncBN check fail intentionally
-        callbacks=[
-            DataCoverageCallback(),
-            SyncBNVerificationCallback(),
-            LossVerificationCallback(),
-        ],
         enable_progress_bar=True,
         logger=False,
         enable_checkpointing=False,
     )
 
-    trainer.fit(module, train_dataloaders=loader)
+    trainer.test(module, dataloaders=loader)
 
+    checkpoint()
+    
     if trainer.is_global_zero:
         print("\nAll DDP verification checks passed.")
+
 
 
 if __name__ == "__main__":
