@@ -35,12 +35,14 @@ import torch.distributed as dist
 from torch.optim import SGD
 from torch.utils.data import Dataset, DataLoader
 
-from lightning import Trainer, LightningModule
+from lightning import Trainer, LightningModule, seed_everything
+from lightning.fabric.utilities.seed import pl_worker_init_function
 
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
 
+SEED = 42
 N_GPUS = 2
 N_SAMPLES = 120
 N_FEATURES = 32
@@ -241,14 +243,25 @@ class DDPContrastiveModule(LightningModule):
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    # Seed every RNG (torch / numpy / python) before building the model so weight
+    # init is reproducible. workers=True installs a per-worker seeding hook so
+    # DataLoader worker processes are seeded deterministically when num_workers>0.
+    seed_everything(SEED, workers=True)
+
     dataset = IndexedDataset(N_SAMPLES, N_FEATURES)
 
+    # Explicit generator + worker_init_fn make reproducibility independent of
+    # Lightning's auto-injection: the generator pins any sampler RNG (used if
+    # shuffle=True), and pl_worker_init_function seeds each worker by base
+    # seed + rank + worker id so num_workers>0 stays deterministic.
     loader = DataLoader(
         dataset,
         batch_size=BATCH_SIZE,
         shuffle=False,
         num_workers=0,
         drop_last=True,     # equal local_bs across ranks -> gather shapes line up
+        generator=torch.Generator().manual_seed(SEED),
+        worker_init_fn=pl_worker_init_function,
     )
 
     encoder = Encoder(N_FEATURES, HIDDEN, EMB_DIM)
